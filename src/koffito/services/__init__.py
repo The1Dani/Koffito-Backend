@@ -3,6 +3,7 @@ from .events import EventService
 from .me import MeService
 from .reports import ReportService
 from .users import UserService
+from .venue import VenueService
 
 __all__ = [
     "AdminEventService",
@@ -12,4 +13,5 @@ __all__ = [
     "MeService",
     "ReportService",
     "UserService",
+    "VenueService",
 ]

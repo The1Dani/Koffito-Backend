@@ -2,6 +2,9 @@
 
 python -m koffito.cli make-admin <email>     give an account admin rights
 python -m koffito.cli revoke-admin <email>   take them away
+python -m koffito.cli add-venue-staff <email> <venue id>     café dashboard access
+python -m koffito.cli remove-venue-staff <email> <venue id>  take it away
+python -m koffito.cli reset-2fa <email>      turn off two-factor sign-in (lost phone)
 python -m koffito.cli seed                   cafés + upcoming coffee talks for a fresh database
 """
 
@@ -33,6 +36,61 @@ def _set_admin(dsn: str, email: str, value: bool) -> int:
             print(f"no account for {email}")
             return 1
     print(f"{email}: admin = {value}")
+    return 0
+
+
+def _set_venue_staff(dsn: str, email: str, venue_id: str, value: bool) -> int:
+    with psycopg.connect(dsn) as conn:
+        user = conn.execute(
+            "select id from public.users where email = %s", [email.strip().lower()]
+        ).fetchone()
+        if user is None:
+            print(f"no account for {email}")
+            return 1
+        if value:
+            if (
+                conn.execute("select 1 from public.venues where id = %s", [venue_id]).fetchone()
+                is None
+            ):
+                print(f"no venue {venue_id}")
+                return 1
+            conn.execute(
+                "insert into public.venue_staff (user_id, venue_id) values (%s, %s)"
+                " on conflict do nothing",
+                [user[0], venue_id],
+            )
+        else:
+            conn.execute(
+                "delete from public.venue_staff where user_id = %s and venue_id = %s",
+                [user[0], venue_id],
+            )
+    print(f"{email}: staff of {venue_id} = {value}")
+    return 0
+
+
+def _reset_2fa(dsn: str, email: str) -> int:
+    with psycopg.connect(dsn) as conn:
+        cur = conn.execute(
+            """
+            with u as (
+              update public.users
+              set totp_secret = null, totp_enabled_at = null, totp_last_step = null
+              where email = %s returning id
+            )
+            update public.refresh_tokens r set revoked_at = now()
+            from u where r.user_id = u.id and r.revoked_at is null
+            """,
+            [email.strip().lower()],
+        )
+        if (
+            conn.execute(
+                "select 1 from public.users where email = %s", [email.strip().lower()]
+            ).fetchone()
+            is None
+        ):
+            print(f"no account for {email}")
+            return 1
+    print(f"{email}: two-factor sign-in reset, signed out everywhere ({cur.rowcount} sessions)")
     return 0
 
 
@@ -82,6 +140,10 @@ def main(argv: list[str] | None = None) -> int:
     dsn = Settings().database_url.get_secret_value()
     if len(args) == 2 and args[0] in ("make-admin", "revoke-admin"):
         return _set_admin(dsn, args[1], args[0] == "make-admin")
+    if len(args) == 3 and args[0] in ("add-venue-staff", "remove-venue-staff"):
+        return _set_venue_staff(dsn, args[1], args[2], args[0] == "add-venue-staff")
+    if len(args) == 2 and args[0] == "reset-2fa":
+        return _reset_2fa(dsn, args[1])
     if args == ["seed"]:
         return _seed(dsn)
     print(__doc__)

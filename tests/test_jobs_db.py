@@ -2,7 +2,9 @@
 
 from datetime import UTC, datetime, timedelta
 
-from koffito.db import Database
+from psycopg.types.json import Jsonb
+
+from koffito.db import Database, DatabaseError, ServiceAuth, UserAuth
 from koffito.jobs.completion import run_completion
 from koffito.jobs.matchmaking import run_matchmaking
 from koffito.jobs.reminders import run_reminders
@@ -59,6 +61,46 @@ async def test_matchmaking_groups_joined_people_and_marks_the_event(clean_db):
     assert sql(
         clean_db, "select count(distinct group_id), min(status::text) from event_participants"
     ) == [(2, "matched")]
+
+
+async def test_apply_event_matches_writes_nothing_when_the_plan_is_stale(clean_db):
+    users = add_users(clean_db, 3)
+    event = add_event(clean_db, hours_from_now=10, size=2)
+    pids = [
+        sql(
+            clean_db,
+            "insert into event_participants (event_id, user_id) values (%s, %s) returning id",
+            [event, u],
+        )[0][0]
+        for u in users
+    ]
+    db = await open_db(clean_db)
+    try:
+        # The plan leaves out the third person (they joined after planning): rejected whole.
+        try:
+            await db.rpc(
+                "apply_event_matches",
+                {"p_event_id": str(event), "p_groups": Jsonb([[str(pids[0]), str(pids[1])]])},
+                auth=ServiceAuth(),
+            )
+            raise AssertionError("stale plan was applied")
+        except DatabaseError as exc:
+            assert "stale_plan" in str(exc)
+        # A signed-in user can't call it.
+        try:
+            await db.rpc(
+                "apply_event_matches",
+                {"p_event_id": str(event), "p_groups": Jsonb([[str(p) for p in pids]])},
+                auth=UserAuth(users[0]),
+            )
+            raise AssertionError("user applied matches")
+        except DatabaseError as exc:
+            assert "not_allowed" in str(exc)
+    finally:
+        await db.close()
+    assert sql(clean_db, "select count(*) from groups") == [(0,)]
+    assert sql(clean_db, "select status::text from events") == [("open",)]
+    assert sql(clean_db, "select distinct status::text from event_participants") == [("joined",)]
 
 
 async def test_venue_assignment_gives_groups_a_cafe(clean_db):

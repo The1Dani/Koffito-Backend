@@ -15,6 +15,11 @@ uv run pytest                         # needs the db container; creates its own 
 ```
 
 Make someone an admin: `uv run python -m koffito.cli make-admin you@example.com`.
+Admins must turn on two-factor sign-in (authenticator app) before admin routes open; lost phone:
+`uv run python -m koffito.cli reset-2fa you@example.com`.
+Give café staff the reservations dashboard:
+`uv run python -m koffito.cli add-venue-staff barista@example.com <venue id>`.
+"Sign in with Google" turns on when `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` are set (see `.env.example`).
 Background jobs (matchmaking, café assignment, reminders, completion):
 `uv run python -m koffito.jobs all --loop`.
 

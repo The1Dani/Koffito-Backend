@@ -64,6 +64,17 @@ class RpcRepository:
             auth=self._auth,
         )
 
+    # --- café staff -------------------------------------------------------------------
+    async def venue_reservations(self) -> list[dict[str, Any]]:
+        return await self._sb.rpc("venue_reservations", {}, auth=self._auth)
+
+    async def venue_respond(self, group_id: UUID, accept: bool, notes: str | None) -> None:
+        await self._sb.rpc(
+            "venue_respond",
+            {"p_group_id": str(group_id), "p_accept": accept, "p_notes": notes},
+            auth=self._auth,
+        )
+
     # --- admin ------------------------------------------------------------------------
     async def is_admin(self) -> bool:
         return await self._sb.rpc("is_admin", {}, auth=self._auth) is True

@@ -15,8 +15,9 @@ from uuid import UUID, uuid4
 
 from ..core.auth import TokenVerifier
 from ..core.config import Settings
-from ..core.errors import AppError, AuthError, UnprocessableError
+from ..core.errors import AppError, AuthError, ConflictError, UnprocessableError
 from ..db import Database, ServiceAuth
+from . import totp
 from .mailer import Mail, Mailer
 from .opaque import new_token, token_hash
 from .passwords import DUMMY_HASH, check_policy, hash_password, needs_rehash, verify_password
@@ -32,6 +33,19 @@ class Session:
     expires_in: int
     refresh_token: str
     refresh_expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class MfaChallenge:
+    """Password was right; the account has 2FA, so a TOTP code is needed for a session."""
+
+    mfa_token: str
+
+
+@dataclass(frozen=True, slots=True)
+class TotpSetup:
+    secret: str
+    otpauth_uri: str
 
 
 class EmailNotVerified(AppError):
@@ -159,7 +173,9 @@ class AuthService:
 
     # --- sign in / out --------------------------------------------------------------------------
 
-    async def login(self, email: str, password: str, *, user_agent: str | None) -> Session:
+    async def login(
+        self, email: str, password: str, *, user_agent: str | None
+    ) -> Session | MfaChallenge:
         user = await self._user_by_email(normalise_email(email))
         if user is None:
             verify_password(DUMMY_HASH, password)  # same cost as a real check
@@ -172,23 +188,7 @@ class AuthService:
             )
 
         if not verify_password(user["password_hash"], password):
-            await self._db.fetch(
-                """
-                update public.users
-                set failed_logins = case when failed_logins + 1 >= %s then 0
-                                         else failed_logins + 1 end,
-                    locked_until = case when failed_logins + 1 >= %s
-                                        then now() + make_interval(mins => %s) else locked_until end
-                where id = %s
-                """,
-                [
-                    self._settings.login_max_failures,
-                    self._settings.login_max_failures,
-                    self._settings.login_lockout_minutes,
-                    user["id"],
-                ],
-                auth=SYSTEM,
-            )
+            await self._record_failure(user["id"])
             raise AuthError("Wrong email or password", code="invalid_credentials")
 
         # Only after the password is right, so this does not reveal which emails exist.
@@ -199,14 +199,163 @@ class AuthService:
         await self._db.fetch(
             """
             update public.users
-            set failed_logins = 0, locked_until = null,
+            -- With 2FA the password alone isn't a success: the counter resets after a right
+            -- code (verify_mfa), or a known password could reset the lockout between guesses.
+            set failed_logins = case when totp_enabled_at is null then 0 else failed_logins end,
+                locked_until = case when totp_enabled_at is null then null else locked_until end,
                 password_hash = coalesce(%s, password_hash)
             where id = %s
             """,
             [new_hash, user["id"]],
             auth=SYSTEM,
         )
+        if user["totp_enabled_at"] is not None:
+            return MfaChallenge(self._verifier.issue_challenge(UUID(user["id"])))
         return await self._start_session(UUID(user["id"]), user_agent=user_agent)
+
+    # --- sign in with Google ---------------------------------------------------------------
+
+    async def oauth_sign_in(
+        self, provider: str, subject: str, email: str, name: str, *, user_agent: str | None
+    ) -> Session | MfaChallenge:
+        """Web sign-in with a provider identity: a session, or the 2FA code step."""
+        user_id = await self.oauth_link(provider, subject, email, name)
+        if await self.has_totp(user_id):
+            return MfaChallenge(self._verifier.issue_challenge(user_id))
+        return await self._start_session(user_id, user_agent=user_agent)
+
+    async def oauth_link(self, provider: str, subject: str, email: str, name: str) -> UUID:
+        """The account for a provider identity the provider says has a verified email.
+
+        Known identity → its account. Otherwise the account with that email is linked (or a new
+        one is created). An existing account that never confirmed its email may have a password
+        chosen by someone else (pre-registration), so linking wipes that password and its
+        pending links and signs it out everywhere — the provider just proved who owns the
+        address. Callers still apply 2FA: an enrolled account gets the code step.
+        """
+        email = normalise_email(email)
+        row = await self._db.fetchrow(
+            """
+            with known as (
+              select user_id as id from public.oauth_identities
+              where provider = %(provider)s and subject = %(subject)s
+            ), created as (
+              insert into public.users (email, password_hash, email_verified_at)
+              select %(email)s, %(unusable)s, now()
+              where not exists (select 1 from known)
+              on conflict (email) do nothing
+              returning id
+            ), p as (
+              insert into public.profiles (id, display_name) select id, %(name)s from created
+              returning id
+            ), s as (
+              insert into public.user_settings (user_id) select id from p returning user_id
+            )
+            select id, true as is_new from created
+            union all
+            select id, false from known
+            """,
+            {
+                "provider": provider,
+                "subject": subject,
+                "email": email,
+                "name": name.strip()[:60],
+                "unusable": hash_password(new_token()),  # nobody knows it; reset sets one
+            },
+            auth=SYSTEM,
+        )
+        if row is None:  # an account with this email exists and isn't linked yet
+            existing = await self._user_by_email(email)
+            if existing is None:
+                raise AuthError("Try signing in again", code="oauth_failed")
+            row = {"id": existing["id"]}
+            if existing["email_verified_at"] is None:
+                await self._db.fetch(
+                    """
+                    with u as (
+                      update public.users
+                      set password_hash = %s, email_verified_at = now(),
+                          password_changed_at = now(), failed_logins = 0, locked_until = null
+                      where id = %s returning id
+                    ), links as (
+                      update public.email_tokens t set used_at = now()
+                      from u where t.user_id = u.id and t.used_at is null
+                    )
+                    update public.refresh_tokens r set revoked_at = now()
+                    from u where r.user_id = u.id and r.revoked_at is null
+                    """,
+                    [hash_password(new_token()), existing["id"]],
+                    auth=SYSTEM,
+                )
+        await self._db.fetch(
+            "insert into public.oauth_identities (provider, subject, user_id, email)"
+            " values (%s, %s, %s, %s) on conflict (provider, subject) do nothing",
+            [provider, subject, row["id"], email],
+            auth=SYSTEM,
+        )
+        return UUID(row["id"])
+
+    # --- two-factor (TOTP) ----------------------------------------------------------------------
+
+    async def verify_mfa(self, mfa_token: str, code: str, *, user_agent: str | None) -> Session:
+        """Second step of a sign-in: the challenge from login + a code from the app."""
+        user_id = self._verifier.verify_challenge(mfa_token)
+        user = await self._totp_user(user_id)
+        if user is None or user["totp_enabled_at"] is None:
+            raise AuthError("Invalid token", code="invalid_token")
+        if user["locked_until"] and datetime.fromisoformat(user["locked_until"]) > datetime.now(
+            UTC
+        ):
+            raise AccountLocked(
+                "Too many attempts. Try again in a few minutes, or reset your password."
+            )
+        if not await self._accept_code(user, code):
+            await self._record_failure(user["id"])
+            raise AuthError("That code didn't work", code="invalid_mfa_code")
+        await self._db.fetch(
+            "update public.users set failed_logins = 0, locked_until = null where id = %s",
+            [user_id],
+            auth=SYSTEM,
+        )
+        return await self._start_session(user_id, user_agent=user_agent, mfa=True)
+
+    async def setup_totp(self, user_id: UUID) -> TotpSetup:
+        """A new (not yet active) secret to scan; it counts once enable_totp() gets a code."""
+        user = await self._totp_user(user_id)
+        if user is None:
+            raise AuthError("Not signed in", code="invalid_token")
+        if user["totp_enabled_at"] is not None:
+            raise ConflictError("Two-factor sign-in is already on", code="mfa_already_enabled")
+        secret = totp.new_secret()
+        await self._db.fetch(
+            "update public.users set totp_secret = %s, totp_last_step = null"
+            " where id = %s and totp_enabled_at is null",
+            [totp.encrypt(secret, self._master), user_id],
+            auth=SYSTEM,
+        )
+        return TotpSetup(secret, totp.otpauth_uri(secret, user["email"]))
+
+    async def enable_totp(self, user_id: UUID, code: str, *, user_agent: str | None) -> Session:
+        """Turn 2FA on with a first valid code; this device gets a 2FA-verified session."""
+        user = await self._totp_user(user_id)
+        if user is None or user["totp_secret"] is None:
+            raise ConflictError("Start two-factor setup first", code="mfa_not_set_up")
+        if user["totp_enabled_at"] is not None:
+            raise ConflictError("Two-factor sign-in is already on", code="mfa_already_enabled")
+        if not await self._accept_code(user, code):
+            raise AuthError("That code didn't work", code="invalid_mfa_code")
+        await self._db.fetch(
+            "update public.users set totp_enabled_at = now() where id = %s", [user_id], auth=SYSTEM
+        )
+        return await self._start_session(user_id, user_agent=user_agent, mfa=True)
+
+    async def start_session(self, user_id: UUID, *, user_agent: str | None) -> Session:
+        """A new sign-in for an already-authenticated user (mobile Google sign-in exchange)."""
+        return await self._start_session(user_id, user_agent=user_agent)
+
+    async def has_totp(self, user_id: UUID) -> bool:
+        user = await self._totp_user(user_id)
+        return user is not None and user["totp_enabled_at"] is not None
 
     async def refresh(self, refresh_token: str, *, user_agent: str | None) -> Session:
         """Rotate: the presented token is spent and a new one in the same family is issued.
@@ -226,13 +375,13 @@ class AuthService:
             with old as (
               update public.refresh_tokens set revoked_at = now(), replaced_by = %s
               where token_hash = %s and revoked_at is null and expires_at > now()
-              returning user_id, family_id
+              returning user_id, family_id, mfa
             ), fresh as (
               insert into public.refresh_tokens
-                (id, user_id, family_id, token_hash, expires_at, user_agent)
-              select %s, user_id, family_id, %s, %s, %s from old
+                (id, user_id, family_id, token_hash, expires_at, user_agent, mfa)
+              select %s, user_id, family_id, %s, %s, %s, mfa from old
             )
-            select user_id from old
+            select user_id, mfa from old
             """,
             [
                 fresh_id,
@@ -256,7 +405,7 @@ class AuthService:
                 await self._revoke_family(known["family_id"])
             raise AuthError("Session expired", code="invalid_refresh")
 
-        access, ttl = self._verifier.issue(UUID(spent["user_id"]))
+        access, ttl = self._verifier.issue(UUID(spent["user_id"]), mfa=spent["mfa"])
         return Session(access, ttl, token, expires_at)
 
     async def logout(self, refresh_token: str | None) -> None:
@@ -323,7 +472,7 @@ class AuthService:
             raise _invalid_link()
 
     async def change_password(
-        self, user_id: UUID, current: str, new: str, *, user_agent: str | None
+        self, user_id: UUID, current: str, new: str, *, user_agent: str | None, mfa: bool = False
     ) -> Session:
         user = await self._db.fetchrow(
             "select email, password_hash from public.users where id = %s", [user_id], auth=SYSTEM
@@ -346,35 +495,89 @@ class AuthService:
             auth=SYSTEM,
         )
         # Every other device is signed out; this one gets a fresh session.
-        return await self._start_session(user_id, user_agent=user_agent)
+        return await self._start_session(user_id, user_agent=user_agent, mfa=mfa)
 
     # --- internals ------------------------------------------------------------------------------
 
     async def _user_by_email(self, email: str) -> dict | None:
         return await self._db.fetchrow(
             """
-            select id, email::text as email, password_hash, email_verified_at, locked_until
+            select id, email::text as email, password_hash, email_verified_at, locked_until,
+                   totp_enabled_at
             from public.users where email = %s
             """,
             [email],
             auth=SYSTEM,
         )
 
-    async def _start_session(self, user_id: UUID, *, user_agent: str | None) -> Session:
+    async def _start_session(
+        self, user_id: UUID, *, user_agent: str | None, mfa: bool = False
+    ) -> Session:
         """A new sign-in: a new refresh-token family and a first access token."""
         token = new_token()
         expires_at = datetime.now(UTC) + timedelta(days=self._settings.refresh_token_ttl_days)
         await self._db.fetch(
             """
             insert into public.refresh_tokens
-              (user_id, family_id, token_hash, expires_at, user_agent)
-            values (%s, %s, %s, %s, %s)
+              (user_id, family_id, token_hash, expires_at, user_agent, mfa)
+            values (%s, %s, %s, %s, %s, %s)
             """,
-            [user_id, uuid4(), token_hash(token), expires_at, (user_agent or "")[:200]],
+            [user_id, uuid4(), token_hash(token), expires_at, (user_agent or "")[:200], mfa],
             auth=SYSTEM,
         )
-        access, ttl = self._verifier.issue(user_id)
+        access, ttl = self._verifier.issue(user_id, mfa=mfa)
         return Session(access, ttl, token, expires_at)
+
+    @property
+    def _master(self) -> str:
+        return self._settings.auth_jwt_secret.get_secret_value()
+
+    async def _totp_user(self, user_id: UUID) -> dict | None:
+        return await self._db.fetchrow(
+            """
+            select id, email::text as email, locked_until, totp_secret, totp_enabled_at,
+                   totp_last_step
+            from public.users where id = %s
+            """,
+            [user_id],
+            auth=SYSTEM,
+        )
+
+    async def _accept_code(self, user: dict, code: str) -> bool:
+        """Check the code and spend its time step in one statement, so it can't be replayed
+        (not even by two requests racing each other)."""
+        step = totp.matching_step(
+            totp.decrypt(user["totp_secret"], self._master), code, after=user["totp_last_step"]
+        )
+        if step is None:
+            return False
+        spent = await self._db.fetchrow(
+            "update public.users set totp_last_step = %s"
+            " where id = %s and coalesce(totp_last_step, -1) < %s returning id",
+            [step, user["id"], step],
+            auth=SYSTEM,
+        )
+        return spent is not None
+
+    async def _record_failure(self, user_id: str | UUID) -> None:
+        """Wrong password or code: count it; too many in a row lock the account for a while."""
+        await self._db.fetch(
+            """
+            update public.users
+            set failed_logins = case when failed_logins + 1 >= %s then 0
+                                     else failed_logins + 1 end,
+                locked_until = case when failed_logins + 1 >= %s
+                                    then now() + make_interval(mins => %s) else locked_until end
+            where id = %s
+            """,
+            [
+                self._settings.login_max_failures,
+                self._settings.login_max_failures,
+                self._settings.login_lockout_minutes,
+                user_id,
+            ],
+            auth=SYSTEM,
+        )
 
     async def _revoke_family(self, family_id: str | UUID) -> None:
         await self._db.fetch(

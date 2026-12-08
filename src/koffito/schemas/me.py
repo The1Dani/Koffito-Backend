@@ -81,6 +81,13 @@ class MeSettings(BaseModel):
     remindersEnabled: bool = True
 
 
+class StaffVenue(BaseModel):
+    """A café the user works at (they get the café dashboard)."""
+
+    id: UUID
+    name: str
+
+
 class MeOut(BaseModel):
     """`get_me()` as the database builds it (camelCase, ready for the app)."""
 
@@ -97,6 +104,7 @@ class MeOut(BaseModel):
     isAdmin: bool
     onboarded: bool
     settings: MeSettings
+    venues: list[StaffVenue] = []
 
 
 class LanguagesIn(StrictModel):

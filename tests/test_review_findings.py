@@ -1,6 +1,6 @@
 """Regression tests for issues found in review."""
 
-from tests.conftest import signup
+from tests.conftest import enroll_mfa, signup
 
 
 def test_pre_registration_cannot_hijack_the_account(client, outbox):
@@ -38,6 +38,7 @@ def test_admin_venue_with_popular_times(client, outbox, clean_db):
 
     headers = signup(client, outbox, "admin@example.com")
     sql(clean_db, "update profiles set is_admin = true")
+    headers, _ = enroll_mfa(client, headers)
     r = client.post(
         "/admin/venues",
         headers=headers,
@@ -84,6 +85,7 @@ def test_page_past_the_end_still_reports_the_total(client, outbox, clean_db):
 
     admin = signup(client, outbox, "admin@example.com")
     sql(clean_db, "update profiles set is_admin = true")
+    admin, _ = enroll_mfa(client, admin)
     for i in range(3):
         client.post(
             "/reports", headers=admin, json={"reason": "other", "details": f"Report number {i}."}

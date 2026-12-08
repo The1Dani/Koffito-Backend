@@ -37,3 +37,21 @@ def test_plan_groups_merges_a_leftover_single_into_the_previous_group():
 def test_plan_groups_leaves_a_lone_participant_unmatched():
     assert plan_groups(people(1), 4) == []
     assert plan_groups([], 4) == []
+
+
+def test_plan_groups_puts_people_who_share_a_language_together():
+    ps = people(4)
+    for p, langs in zip(ps, (["ro"], ["en"], ["en"], ["ro"]), strict=True):
+        p["languages"] = langs
+    assert ids(plan_groups(ps, 2)) == [["p0", "p3"], ["p1", "p2"]]
+
+
+def test_plan_groups_breaks_language_ties_by_survey_overlap():
+    ps = people(4)
+    for p in ps:
+        p["languages"] = ["ro"]
+    ps[0]["survey"] = {"interests": ["books", "jazz"]}
+    ps[1]["survey"] = {"interests": ["football"]}
+    ps[2]["survey"] = {"interests": ["jazz"]}
+    ps[3]["survey"] = {"interests": ["football"]}
+    assert ids(plan_groups(ps, 2)) == [["p0", "p2"], ["p1", "p3"]]

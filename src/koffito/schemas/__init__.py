@@ -31,8 +31,12 @@ from .me import (
 )
 from .reports import ReportIn, ReportOut, ReportReason, ReportStatus
 from .users import PublicProfileOut
+from .venue import ReservationGuest, ReservationOut, ReservationResponseIn
 
 __all__ = [
+    "ReservationGuest",
+    "ReservationOut",
+    "ReservationResponseIn",
     "AdminEventOut",
     "AdminParticipantOut",
     "AdminReportOut",

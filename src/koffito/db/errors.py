@@ -65,6 +65,8 @@ RPC_ERRORS: dict[str, tuple[int, str]] = {
     "invalid_rating": (422, "invalid_rating"),
     "event_in_the_past": (422, "event_in_the_past"),
     "not_admin": (403, "admin_required"),
+    "not_venue_staff": (404, "reservation_not_found"),
+    "reservation_closed": (409, "reservation_closed"),
 }
 
 # Postgres SQLSTATE / our codes → HTTP status + stable code.

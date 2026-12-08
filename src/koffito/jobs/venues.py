@@ -9,7 +9,9 @@ Flow:
   2. load active venues (capacity, coordinates, popular_times)
   3. choose_venue(): capacity >= group size (v2: distance to the members, popular_times)
   4. PATCH the group: venue_id
-  5. reservations are confirmed by an admin, not here; the event turns 'confirmed' then
+  5. the café's staff accept or deny it on their dashboard (venue_respond); a denial clears
+     venue_id and lands the group back here, never at that café again. Once every group is
+     accepted the event turns 'confirmed'.
 """
 
 import logging
@@ -29,9 +31,15 @@ class VenueStats:
 
 
 def choose_venue(group: dict[str, Any], venues: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """The first active café that seats the group: largest capacity first, then by name."""
+    """The first active café that seats the group and hasn't denied it: largest capacity
+    first, then by name."""
     size = group["events"]["target_group_size"]
-    fitting = [v for v in venues if v.get("capacity") is None or v["capacity"] >= size]
+    denied = set(group.get("denied_venue_ids") or ())
+    fitting = [
+        v
+        for v in venues
+        if v["id"] not in denied and (v.get("capacity") is None or v["capacity"] >= size)
+    ]
     if not fitting:
         logger.warning("no café seats %d people: group %s left without a venue", size, group["id"])
         return None
@@ -44,7 +52,7 @@ async def run_venue_assignment(sb: Database, *, now: datetime | None = None) -> 
     stats = VenueStats()
     groups = await sb.fetch(
         """
-        select g.id, g.event_id, g.venue_id,
+        select g.id, g.event_id, g.venue_id, g.denied_venue_ids,
                jsonb_build_object('event_at', e.event_at, 'status', e.status,
                                   'target_group_size', e.target_group_size) as events
         from public.groups g

@@ -16,6 +16,7 @@ from ..services import (
     MeService,
     ReportService,
     UserService,
+    VenueService,
 )
 
 __all__ = [
@@ -35,6 +36,7 @@ __all__ = [
     "get_settings",
     "get_db",
     "get_user_service",
+    "get_venue_service",
     "require_admin",
 ]
 
@@ -54,11 +56,18 @@ def get_auth_service(request: Request) -> AuthService:
 async def require_admin(
     user: AuthenticatedUser = Depends(get_current_user),
     sb: Database = Depends(get_db),
+    auth_service: AuthService = Depends(get_auth_service),
 ) -> AuthenticatedUser:
-    """Admin gate: asks the database (`is_admin()`, i.e. `profiles.is_admin`) as this user.
-    Nothing in the token is trusted for this."""
+    """Admin gate: the database must say admin (`is_admin()`, i.e. `profiles.is_admin`) and the
+    session must have passed the authenticator-code step (`mfa` claim, set only by us)."""
     if await sb.rpc("is_admin", {}, auth=UserAuth(user.id)) is not True:
         raise ForbiddenError("Admins only", code="admin_required")
+    if not user.claims.get("mfa"):
+        if await auth_service.has_totp(user.id):
+            raise ForbiddenError("Sign in again with your authenticator code", code="mfa_required")
+        raise ForbiddenError(
+            "Turn on two-factor sign-in to use admin tools", code="mfa_setup_required"
+        )
     return user
 
 
@@ -95,6 +104,13 @@ def get_user_service(
     sb: Database = Depends(get_db),
 ) -> UserService:
     return UserService(sb, user)
+
+
+def get_venue_service(
+    user: AuthenticatedUser = Depends(get_current_user),
+    sb: Database = Depends(get_db),
+) -> VenueService:
+    return VenueService(sb, user)
 
 
 def get_report_service(

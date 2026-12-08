@@ -5,7 +5,7 @@ Every test goes through the real API and database.
 
 from datetime import UTC, datetime, timedelta
 
-from tests.conftest import signup, sql
+from tests.conftest import enroll_mfa, signup, sql
 
 SURVEY = {"survey_data": {"why": ["socialize"], "personality": ["extrovert"]}, "completed": True}
 
@@ -194,6 +194,7 @@ def test_admin_can_manage_venues_events_and_reports(client, outbox, clean_db):
     admin = signup(client, outbox, "admin@example.com", name="Admin")
     make_admin(clean_db, "admin@example.com")
     assert client.get("/me", headers=admin).json()["isAdmin"] is True
+    admin, _ = enroll_mfa(client, admin)
 
     r = client.post("/admin/venues", headers=admin, json={"name": "Pasio", "address": "Strada 2"})
     assert r.status_code == 201

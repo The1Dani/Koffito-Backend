@@ -26,7 +26,8 @@ class Settings(BaseSettings):
 
     # --- Our own auth ---------------------------------------------------------------------
     # HMAC key for access tokens (HS256). At least 32 random bytes: `python -c "import secrets;
-    # print(secrets.token_urlsafe(48))"`. Rotating it signs everyone out.
+    # print(secrets.token_urlsafe(48))"`. Rotating it signs everyone out, and it also unlocks
+    # the stored 2FA secrets: after a rotation every 2FA user needs `cli reset-2fa <email>`.
     auth_jwt_secret: SecretStr
     auth_issuer: str = "koffito"
     auth_audience: str = "koffito-app"
@@ -43,6 +44,13 @@ class Settings(BaseSettings):
     # Path the refresh cookie is scoped to, as the browser sees it. The web app reaches the API
     # under /api (dev proxy / reverse proxy), so its auth routes are /api/auth/*.
     auth_cookie_path: str = "/api/auth"
+    # "Sign in with Google" (off unless both are set). Register this redirect URI with Google:
+    # {APP_BASE_URL}{AUTH_COOKIE_PATH}/oauth/google/callback
+    google_client_id: str | None = None
+    google_client_secret: SecretStr | None = None
+    # The mobile app's URL scheme; Google sign-in started from the app returns to
+    # {scheme}://oauth-callback.
+    native_app_scheme: str = "koffito"
 
     # --- Email (SMTP) ---------------------------------------------------------------------
     smtp_host: str = "localhost"
@@ -107,6 +115,14 @@ class Settings(BaseSettings):
             if self.trusted_hosts == ["*"]:
                 raise ValueError("TRUSTED_HOSTS must be explicit in production")
         return self
+
+    @property
+    def google_enabled(self) -> bool:
+        return bool(self.google_client_id and self.google_client_secret)
+
+    @property
+    def google_redirect_uri(self) -> str:
+        return f"{self.app_base_url}{self.auth_cookie_path}/oauth/google/callback"
 
     @property
     def cookie_secure(self) -> bool:

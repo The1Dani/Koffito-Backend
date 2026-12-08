@@ -78,6 +78,15 @@ User-facing (keyed on `app.uid()`; errors are `raise exception '<name>'`):
 | `is_admin()` | every admin route | |
 | `create_event(...)` | `POST /admin/events` | `not_admin`, `event_in_the_past` |
 | `admin_list_events()` | `GET /admin/events[/{id}]` | (empty for non-admins) |
+| `venue_reservations()` | `GET /venue/reservations` | (empty for non-staff; guests are email + accept time only) |
+| `venue_respond(p_group_id, p_accept, p_notes)` | `POST /venue/reservations/{id}` | `not_venue_staff`, `reservation_closed` |
+| `apply_event_matches(p_event_id, p_groups)` | matchmaking job (no user only) | `not_allowed`, `event_not_open`, `stale_plan` |
+
+`apply_event_matches` writes one event's whole matchmaking plan (groups, members, event status)
+in one transaction, under the same event lock `join_event` takes, and refuses a plan that no
+longer covers exactly the people waiting. Tables added after 003: `venue_staff` (café dashboard
+access), `groups.denied_venue_ids` (cafés that said no), `oauth_identities` (Google sign-in),
+`users.totp_*` and `refresh_tokens.mfa` (two-factor sign-in).
 
 Helpers used by policies: `is_group_member`, `group_revealed`, `shares_revealed_group`,
 `can_see_venue`, `attended_event`, `profile_card`, `venue_card`. Triggers: `default_reveal_at`,

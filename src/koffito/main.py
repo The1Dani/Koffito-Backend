@@ -16,9 +16,11 @@ from .api.routes import (
     auth,
     events,
     me,
+    oauth,
     reports,
     root,
     users,
+    venue,
 )
 from .auth.mailer import Mailer
 from .auth.service import AuthService
@@ -127,6 +129,7 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None) 
 
     app.include_router(root.router)
     app.include_router(auth.router)
+    app.include_router(oauth.router)
     app.include_router(me.router)
     app.include_router(events.router)
     app.include_router(users.router)
@@ -134,4 +137,5 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None) 
     app.include_router(admin_events.router)
     app.include_router(admin_venues.router)
     app.include_router(admin_reports.router)
+    app.include_router(venue.router)
     return app

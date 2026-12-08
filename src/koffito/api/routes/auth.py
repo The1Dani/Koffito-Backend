@@ -1,9 +1,14 @@
 """`/auth/*`: sign up, email verification, sign in, refresh, sign out, password reset/change.
 
-The access token is returned in the JSON body (the app keeps it in memory only). The refresh
-token never touches JavaScript: it lives in an httpOnly, SameSite=Strict cookie scoped to the
-auth routes. The cookie-based routes also require `X-Requested-With: koffito`, a header a
-cross-site form or image cannot send, as a second CSRF guard.
+The access token is returned in the JSON body (the app keeps it in memory only). For the web
+app the refresh token never touches JavaScript: it lives in an httpOnly, SameSite=Strict cookie
+scoped to the auth routes. The cookie-based routes also require `X-Requested-With: koffito`, a
+header a cross-site form or image cannot send, as a second CSRF guard.
+
+The mobile app has no browser cookie jar to rely on. It sends `X-Koffito-Client: native`, gets
+the refresh token in the JSON body as well (and keeps it in the OS keychain), and sends it back
+in the body of /auth/refresh and /auth/logout. A token in a body can't be sent by another site,
+so this adds no CSRF exposure.
 """
 
 import logging
@@ -12,7 +17,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response, stat
 from pydantic import BaseModel, EmailStr, Field
 
 from ...auth.mailer import Mail, Mailer
-from ...auth.service import AuthService, Session, normalise_email
+from ...auth.service import AuthService, MfaChallenge, Session, normalise_email
 from ...core.errors import AuthError, ForbiddenError, RateLimitedError
 from ...core.ratelimit import RateLimit, rate_limited
 from ..deps import AuthenticatedUser, get_auth_service, get_current_user
@@ -23,6 +28,7 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 COOKIE = "koffito_refresh"
 CSRF_HEADER = "x-requested-with"
+CLIENT_HEADER = "x-koffito-client"
 
 AUTH = rate_limited(
     lambda s: RateLimit(s.rate_limit_auth_limit, s.rate_limit_auth_window_seconds, "auth")
@@ -60,10 +66,37 @@ class ChangePasswordIn(BaseModel):
     new_password: str = Field(min_length=1, max_length=256)
 
 
+class MfaVerifyIn(BaseModel):
+    mfa_token: str = Field(min_length=20, max_length=2000)
+    code: str = Field(min_length=6, max_length=10)
+
+
+class CodeIn(BaseModel):
+    code: str = Field(min_length=6, max_length=10)
+
+
+class MfaChallengeOut(BaseModel):
+    """Login's answer for accounts with 2FA: send `mfa_token` + a code to /auth/mfa/verify."""
+
+    mfa_required: bool = True
+    mfa_token: str
+
+
+class TotpSetupOut(BaseModel):
+    secret: str
+    otpauth_uri: str
+
+
 class SessionOut(BaseModel):
     access_token: str
     token_type: str = "bearer"
     expires_in: int
+    # Only for the mobile app (`X-Koffito-Client: native`); the web gets it as a cookie only.
+    refresh_token: str | None = None
+
+
+class RefreshIn(BaseModel):
+    refresh_token: str = Field(min_length=20, max_length=200)
 
 
 class AcceptedOut(BaseModel):
@@ -104,7 +137,26 @@ def _set_cookie(request: Request, response: Response, session: Session) -> Sessi
         samesite="strict",
     )
     response.headers["Cache-Control"] = "no-store"
-    return SessionOut(access_token=session.access_token, expires_in=session.expires_in)
+    return SessionOut(
+        access_token=session.access_token,
+        expires_in=session.expires_in,
+        refresh_token=session.refresh_token if is_native(request) else None,
+    )
+
+
+def is_native(request: Request) -> bool:
+    return request.headers.get(CLIENT_HEADER, "").lower() == "native"
+
+
+async def _refresh_token(request: Request) -> str | None:
+    """The cookie (web), or for the mobile app the `refresh_token` in the JSON body."""
+    token = request.cookies.get(COOKIE)
+    if token or not is_native(request):
+        return token
+    try:
+        return RefreshIn.model_validate(await request.json()).refresh_token
+    except ValueError:  # no / bad body
+        return None
 
 
 def _clear_cookie(request: Request, response: Response) -> None:
@@ -188,15 +240,56 @@ async def verify_email(
     return _set_cookie(request, response, session)
 
 
-@router.post("/login", response_model=SessionOut, dependencies=[Depends(AUTH)])
+@router.post("/login", response_model=SessionOut | MfaChallengeOut, dependencies=[Depends(AUTH)])
 async def login(
     body: LoginIn,
     request: Request,
     response: Response,
     service: AuthService = Depends(get_auth_service),
 ):
+    """A session, or — for accounts with two-factor sign-in — a challenge for /auth/mfa/verify."""
     # Per-account protection for logins is the lockout in AuthService.login.
-    session = await service.login(body.email, body.password, user_agent=_user_agent(request))
+    result = await service.login(body.email, body.password, user_agent=_user_agent(request))
+    if isinstance(result, MfaChallenge):
+        response.headers["Cache-Control"] = "no-store"
+        return MfaChallengeOut(mfa_token=result.mfa_token)
+    return _set_cookie(request, response, result)
+
+
+@router.post("/mfa/verify", response_model=SessionOut, dependencies=[Depends(AUTH)])
+async def mfa_verify(
+    body: MfaVerifyIn,
+    request: Request,
+    response: Response,
+    service: AuthService = Depends(get_auth_service),
+):
+    """Second sign-in step. Wrong codes count toward the same lockout as wrong passwords."""
+    session = await service.verify_mfa(body.mfa_token, body.code, user_agent=_user_agent(request))
+    return _set_cookie(request, response, session)
+
+
+@router.post("/mfa/setup", response_model=TotpSetupOut, dependencies=[Depends(AUTH)])
+async def mfa_setup(
+    response: Response,
+    user: AuthenticatedUser = Depends(get_current_user),
+    service: AuthService = Depends(get_auth_service),
+):
+    """Signed in: a new secret for the authenticator app (not active until /auth/mfa/enable)."""
+    setup = await service.setup_totp(user.id)
+    response.headers["Cache-Control"] = "no-store"
+    return TotpSetupOut(secret=setup.secret, otpauth_uri=setup.otpauth_uri)
+
+
+@router.post("/mfa/enable", response_model=SessionOut, dependencies=[Depends(AUTH)])
+async def mfa_enable(
+    body: CodeIn,
+    request: Request,
+    response: Response,
+    user: AuthenticatedUser = Depends(get_current_user),
+    service: AuthService = Depends(get_auth_service),
+):
+    """Turn two-factor sign-in on with a first code; returns a 2FA-verified session."""
+    session = await service.enable_totp(user.id, body.code, user_agent=_user_agent(request))
     return _set_cookie(request, response, session)
 
 
@@ -206,7 +299,7 @@ async def refresh(
 ):
     """New access token from the refresh cookie (which is rotated)."""
     _require_csrf_header(request)
-    token = request.cookies.get(COOKIE)
+    token = await _refresh_token(request)
     if not token:
         raise AuthError("Not signed in", code="invalid_refresh")
     try:
@@ -222,7 +315,7 @@ async def logout(
     request: Request, response: Response, service: AuthService = Depends(get_auth_service)
 ):
     _require_csrf_header(request)
-    await service.logout(request.cookies.get(COOKIE))
+    await service.logout(await _refresh_token(request))
     _clear_cookie(request, response)
     response.status_code = status.HTTP_204_NO_CONTENT
     return response
@@ -265,6 +358,10 @@ async def change_password(
 ):
     """Signed in: change the password. Other devices are signed out; this one stays in."""
     session = await service.change_password(
-        user.id, body.current_password, body.new_password, user_agent=_user_agent(request)
+        user.id,
+        body.current_password,
+        body.new_password,
+        user_agent=_user_agent(request),
+        mfa=bool(user.claims.get("mfa")),
     )
     return _set_cookie(request, response, session)

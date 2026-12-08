@@ -34,7 +34,9 @@ refresh token: httpOnly cookie ──cookie──▶   auth/service.py rotate / 
 
 - Access-token checks: algorithm pinned to HS256 (`alg: none` and algorithm switching are
   refused), signature, `exp` (10 s leeway), `iss`, `aud`, `typ=access`, `sub` is a UUID. The
-  token carries **no permissions**: only the user id is trusted.
+  token carries **no permissions**: the user id is the identity; the only other claim acted on
+  is `mfa: true`, meaning this sign-in passed the authenticator-code step (it is copied to every
+  refreshed token through `refresh_tokens.mfa`).
 - **Rotation**: every `/auth/refresh` spends the presented refresh token (one conditional
   `UPDATE`, so two concurrent requests can't both succeed) and issues a new one in the same
   *family*.
@@ -45,8 +47,49 @@ refresh token: httpOnly cookie ──cookie──▶   auth/service.py rotate / 
 - **CSRF**: the cookie is `SameSite=Strict` and the cookie-based routes (`/auth/refresh`,
   `/auth/logout`) also require the header `X-Requested-With: koffito`, which a cross-site form
   or image cannot send.
+- **Native apps** (`X-Koffito-Client: native`) get the refresh token in the JSON body and send
+  it back in the body of `/auth/refresh` and `/auth/logout`; the app keeps it in the OS
+  keychain/keystore. CSRF does not apply (no cookie), and rotation and reuse detection are the
+  same rows and code paths as for the cookie.
 - Logout revokes the family. Password change and password reset revoke **all** of the user's
   refresh tokens.
+
+## Two-factor sign-in (TOTP) — `src/koffito/auth/totp.py`
+
+- Authenticator-app codes (RFC 6238: SHA-1, 30 s, 6 digits, ±1 step for clock drift), stdlib
+  `hmac` with a constant-time compare; tested against the RFC vectors.
+- Setup: `POST /auth/mfa/setup` stores a new secret, **encrypted** (AES-GCM, key derived from
+  `AUTH_JWT_SECRET`); it only counts after `POST /auth/mfa/enable` gets a valid code.
+- Login of an enrolled account returns a 5-minute challenge (`typ=mfa_challenge`, useless as an
+  access token) instead of a session; `POST /auth/mfa/verify` exchanges it plus a code.
+- A code's time step is spent in the same `UPDATE` that accepts it (`totp_last_step`), so a code
+  can't be replayed, even by two racing requests. Wrong codes count toward the login lockout.
+- **Admin routes require it**: `require_admin` needs the database's admin flag *and* an
+  `mfa` session; otherwise `403 mfa_setup_required` (not enrolled) or `403 mfa_required`.
+- Lost phone: `python -m koffito.cli reset-2fa <email>` (also signs that account out).
+
+## Sign in with Google — `src/koffito/auth/oauth.py`, `api/routes/oauth.py`
+
+- Off unless `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set. Redirect URI to register:
+  `{APP_BASE_URL}{AUTH_COOKIE_PATH}/oauth/google/callback`.
+- Authorization-code flow with PKCE (S256). `state` + verifier live in an `httpOnly`,
+  `SameSite=Lax` cookie (Lax so it survives Google's redirect back); a mismatched state is
+  refused (no login CSRF).
+- The code is exchanged server-to-server; the ID token comes straight from Google's token
+  endpoint over TLS (OIDC Core 3.1.3.7), and `iss`, `aud`, `exp` and `email_verified` are
+  checked. Unverified Google emails are refused.
+- Identities are keyed on Google's `sub` (`oauth_identities`), not the email. Linking to an
+  existing account whose email was never confirmed **wipes its password, its pending links and
+  its sessions** first (closing the pre-registration takeover, same idea as migration 002).
+- Success sets the normal refresh cookie and redirects to `/oauth-callback`; no token is ever
+  in a URL. Accounts with 2FA still get the code step (the challenge goes in the URL fragment,
+  which browsers never send to a server).
+- **Native apps** cannot receive a cookie from the system browser, so the callback redirects to
+  `koffito://oauth-callback?code=…`. The code is a 60-second JWT (`typ=oauth_exchange`) that is
+  bound to the app's PKCE challenge (`chl` claim): another app that registers the same URL
+  scheme and steals the code still cannot swap it at `POST /auth/oauth/exchange` without the
+  verifier, which never leaves the app. A 2FA account gets `?mfa_token=…` instead, which is
+  useless without the authenticator code.
 
 ## Email verification and password reset
 
@@ -103,6 +146,11 @@ read it with `app.uid()` and enforce the rules (`db/migrations/001_schema.sql`):
   can only be changed from the server (`python -m koffito.cli make-admin`), never through the
   API.
 - `tests/test_access_rules.py` checks each of these rules against a real database.
+
+Café staff (`venue_staff`, set only by `cli add-venue-staff`) see reservations at their own
+cafés through `venue_reservations()`: time, headcount, status/notes and, per guest, **only
+email and accept time** — never names, ages or survey answers. `venue_respond()` checks the
+caller staffs the group's café and answers "not found" otherwise, so ids can't be probed.
 
 ## SQL injection
 

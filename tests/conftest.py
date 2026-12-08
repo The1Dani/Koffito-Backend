@@ -137,3 +137,16 @@ def sql(dsn: str, query: str, params: list | None = None) -> list[tuple]:
     with psycopg.connect(dsn, autocommit=True) as conn:
         cur = conn.execute(query, params or [])  # type: ignore[arg-type]
         return cur.fetchall() if cur.description else []
+
+
+def enroll_mfa(client: TestClient, headers: dict[str, str]) -> tuple[dict[str, str], str]:
+    """Turn on 2FA for the signed-in user; returns (2FA-verified headers, TOTP secret)."""
+    import time
+
+    from koffito.auth import totp
+
+    secret = client.post("/auth/mfa/setup", headers=headers).json()["secret"]
+    code = totp.code_at(secret, int(time.time() // totp.STEP))
+    r = client.post("/auth/mfa/enable", headers=headers, json={"code": code})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}, secret

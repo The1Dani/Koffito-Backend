@@ -1,8 +1,10 @@
 """Access tokens: issued by us (src/koffito/auth), verified here on every request.
 
 Access tokens are short-lived JWTs signed with HS256 using `AUTH_JWT_SECRET`, a key only this
-server knows. They carry no permissions: `sub` (the user id) is the only claim the API acts on,
-and anything else (admin rights, data visibility) is decided by the database for that user.
+server knows. They carry no permissions: `sub` (the user id) is the identity the API acts on,
+and admin rights and data visibility are decided by the database for that user. The one
+other claim used is `mfa`, a fact about how the session was signed in (with the
+authenticator-app code step); admin routes require it on top of the database's admin flag.
 """
 
 import secrets
@@ -19,6 +21,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from .errors import AuthError
 
 ALGORITHM = "HS256"
+CHALLENGE_TTL_SECONDS = 300  # time to type the authenticator code after the password
+EXCHANGE_TTL_SECONDS = 60  # mobile Google sign-in: one-time code → session
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,21 +51,53 @@ class TokenVerifier:
         self._ttl = ttl_seconds
         self._leeway = leeway
 
-    def issue(self, user_id: UUID, *, now: float | None = None) -> tuple[str, int]:
+    def issue(
+        self, user_id: UUID, *, now: float | None = None, mfa: bool = False
+    ) -> tuple[str, int]:
         """A new access token for `user_id` and its lifetime in seconds."""
+        return self._encode(user_id, "access", self._ttl, now=now, mfa=mfa), self._ttl
+
+    def issue_challenge(self, user_id: UUID, *, now: float | None = None) -> str:
+        """Proof that the password was right, exchanged with a TOTP code for a session.
+        Its `typ` is not `access`, so it opens no API route by itself."""
+        return self._encode(user_id, "mfa_challenge", CHALLENGE_TTL_SECONDS, now=now)
+
+    def verify_challenge(self, token: str) -> UUID:
+        return self.verify(token, typ="mfa_challenge").id
+
+    def issue_exchange(self, user_id: UUID, code_challenge: str) -> str:
+        """Mobile Google sign-in: a 60-second code the app trades for a session. It is bound
+        to the app's PKCE challenge, so only the app that started the sign-in can use it."""
+        return self._encode(
+            user_id, "oauth_exchange", EXCHANGE_TTL_SECONDS, now=None, extra={"chl": code_challenge}
+        )
+
+    def _encode(
+        self,
+        user_id: UUID,
+        typ: str,
+        ttl: int,
+        *,
+        now: float | None,
+        mfa: bool = False,
+        extra: dict[str, str] | None = None,
+    ) -> str:
         issued_at = int(now if now is not None else time.time())
         claims = {
             "sub": str(user_id),
             "iss": self._issuer,
             "aud": self._audience,
             "iat": issued_at,
-            "exp": issued_at + self._ttl,
+            "exp": issued_at + ttl,
             "jti": secrets.token_urlsafe(12),
-            "typ": "access",
+            "typ": typ,
         }
-        return jwt.encode(claims, self._secret, algorithm=ALGORITHM), self._ttl
+        if mfa:
+            claims["mfa"] = True
+        claims.update(extra or {})
+        return jwt.encode(claims, self._secret, algorithm=ALGORITHM)
 
-    def verify(self, token: str) -> AuthenticatedUser:
+    def verify(self, token: str, *, typ: str = "access") -> AuthenticatedUser:
         try:
             header = jwt.get_unverified_header(token)
         except jwt.PyJWTError as exc:
@@ -83,7 +119,7 @@ class TokenVerifier:
             raise AuthError("Token expired", code="token_expired") from exc
         except jwt.PyJWTError as exc:
             raise AuthError("Invalid token", code="invalid_token") from exc
-        if claims.get("typ") != "access":
+        if claims.get("typ") != typ:
             raise AuthError("Invalid token", code="invalid_token")
         try:
             user_id = UUID(str(claims["sub"]))

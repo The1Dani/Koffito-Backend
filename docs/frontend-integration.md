@@ -44,12 +44,32 @@ Cookie-based routes (`/auth/refresh`, `/auth/logout`) require the header
 | `POST /auth/register` | `{"email", "password", "first_name"}` | `202 {"ok": true}` — always, even if the email is taken. A confirmation link is emailed. |
 | `POST /auth/resend-verification` | `{"email"}` | `202` — emails a link to **confirm and choose the password** (`/reset-password?token=…`, handled like a reset) |
 | `POST /auth/verify-email` | `{"token"}` (from the link `/verify-email?token=…`) | session; `400 invalid_link` if expired/used |
-| `POST /auth/login` | `{"email", "password"}` | session; `401 invalid_credentials`, `403 email_not_verified`, `429 account_locked` |
+| `POST /auth/login` | `{"email", "password"}` | session, **or** `{"mfa_required": true, "mfa_token"}` for accounts with 2FA (no cookie, no access token); `401 invalid_credentials`, `403 email_not_verified`, `429 account_locked` |
+| `POST /auth/mfa/verify` | `{"mfa_token", "code"}` | session (2FA-verified); `401 invalid_mfa_code`, `401 invalid_token` (challenge expired → log in again) |
+| `POST /auth/mfa/setup` | — + Bearer | `{"secret", "otpauth_uri"}` to add to an authenticator app; `409 mfa_already_enabled` |
+| `POST /auth/mfa/enable` | `{"code"}` + Bearer | 2FA turned on; new 2FA-verified session for this device |
+| `GET /auth/oauth/providers` | — | `{"providers": ["google"]}` (empty when not configured) |
+| `GET /auth/oauth/google/start` | — (full-page navigation) | redirect to Google; back at `/oauth-callback` (then call `/auth/refresh`), `/login#mfa_token=…` (2FA), or `/login?oauth_error=<code>` |
 | `POST /auth/refresh` | — (cookie) | new session; the cookie is rotated. `401 invalid_refresh` → signed out |
 | `POST /auth/logout` | — (cookie) | `204`; that sign-in is revoked on every device it reached |
 | `POST /auth/forgot-password` | `{"email"}` | `202` — always; a reset link is emailed if the account exists |
 | `POST /auth/reset-password` | `{"token", "password"}` (link `/reset-password?token=…`) | `204`; every session is signed out |
 | `POST /auth/change-password` | `{"current_password", "new_password"}` + Bearer | new session for this device; others signed out |
+
+### Native apps (the Expo app)
+
+Send `X-Koffito-Client: native` on every request. Then:
+
+- Every session response also carries `"refresh_token"`; keep it in the OS keychain
+  (expo-secure-store), never in plain storage. No cookie is relied on.
+- `POST /auth/refresh` and `POST /auth/logout` take `{"refresh_token"}` in the body (rotation
+  and reuse detection work exactly as with the cookie).
+- Google: generate a PKCE `code_verifier`, open
+  `GET /auth/oauth/google/start?code_challenge=<base64url(sha256(verifier))>` in an auth
+  session browser. It comes back to `koffito://oauth-callback` with one of `?code=…` (60 s,
+  single purpose), `?mfa_token=…` (2FA: finish with `/auth/mfa/verify`) or `?error=<code>`.
+  Swap the code with `POST /auth/oauth/exchange {"code", "code_verifier"}` for a session;
+  `401 invalid_token` if it expired or the verifier does not match.
 
 Weak passwords are refused with `422 weak_password` and a user-facing message (min 8 chars, not
 a common password, not the email). Sign-in attempts are rate limited per IP; email-sending
@@ -326,7 +346,9 @@ Response:
 ### 5.5 Admin (only when `GET /me` says `isAdmin: true`)
 
 Admin-ness is decided by the server on every request (`profiles.is_admin`); a non-admin gets
-`403 admin_required`. Do not cache the flag beyond the current session.
+`403 admin_required`. Do not cache the flag beyond the current session. Admins also need a
+2FA-verified sign-in: `403 mfa_setup_required` → run the `/auth/mfa/setup` + `/auth/mfa/enable`
+flow; `403 mfa_required` → log out and back in with the code.
 
 | Method & path | Body / query | Response |
 | --- | --- | --- |
@@ -354,6 +376,15 @@ google_place_id, latitude, longitude, rating, popular_times, capacity, is_active
 
 `Report` (admin view): `id, reason, details, status, created_at, updated_at, event_id, reporter_id,
 reported_by (name), reported_user_id, reported_user_name, handled_by`.
+
+### 5.6 Café dashboard (only when `GET /me` lists `venues`)
+
+`GET /me` includes `"venues": [{"id", "name"}]`, the cafés the user works at.
+
+| Method & path | Body | Response |
+| --- | --- | --- |
+| `GET /venue/reservations` | | `[{"id", "venueId", "venueName", "eventAt", "status": "pending|confirmed|cancelled", "notes", "people", "guests": [{"email", "acceptedAt"}]}]` — upcoming and last 12 h |
+| `POST /venue/reservations/{id}` → 204 | `{"accept": true, "notes": null}` | accepting every group of an event confirms the event; denying sends the group to another café. `404 reservation_not_found`, `409 reservation_closed` |
 
 ## 6. Typical flows
 
