@@ -2,6 +2,8 @@ name: CD-Deploy
 
 on:
   workflow_dispatch:      # adds a "Run workflow" button in the Actions tab
+  push:
+    branches: ["**"]
 
 permissions:
   contents: read
