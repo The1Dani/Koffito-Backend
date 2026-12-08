@@ -128,6 +128,10 @@ refresh token: httpOnly cookie ──cookie──▶   auth/service.py rotate / 
 - Data routes keep their per-user limits (read / write / report / admin).
 - The limiter is in memory per process; behind several replicas, plug in a shared store with
   the same `hit()` interface.
+- The client IP comes from `X-Forwarded-For` when the request arrives from an address in
+  `FORWARDED_ALLOW_IPS` (Docker image default `*`, i.e. any). If clients can reach the
+  container without going through your reverse proxy, they can fake that header and dodge the
+  per-IP limit, so in production set `FORWARDED_ALLOW_IPS` to the proxy's address.
 
 ## Authorization (who may see and do what)
 

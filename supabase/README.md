@@ -1,4 +1,8 @@
-# Supabase
+# Supabase (archived)
+
+> **Archived.** The backend no longer uses Supabase. The live schema is `db/migrations/`
+> (applied with `python -m koffito.migrate`). These files are kept as history only, and the
+> text below describes the old setup.
 
 The Koffito database lives in the Supabase project **koffito** (`gxdebgnkrstzxtlvcsix`,
 eu-west-1). The cloud project is the source of truth for the schema; the files in

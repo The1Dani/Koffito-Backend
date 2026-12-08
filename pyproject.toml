@@ -1,7 +1,7 @@
 [project]
 name = "koffito"
 version = "0.1.0"
-description = "Koffito backend: FastAPI API in front of Supabase (auth + RLS-guarded data)"
+description = "Koffito backend: FastAPI API with its own auth on Postgres"
 readme = "README.md"
 authors = [
     { name = "The1Dani", email = "daniel.canter2013@gmail.com" }
