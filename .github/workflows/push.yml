@@ -1,7 +1,20 @@
+name: push
+
+# A push to dev/main happens when a PR is merged, so this is the "on merge" pipeline.
 on:
   push:
     branches: [dev, main]
+
+permissions:
+  contents: read
+  packages: write
+
 jobs:
+  build_and_push:
+    uses: ./.github/workflows/docker.yml
+    with:
+      push: true
+
   notify_docs:
     runs-on: ubuntu-latest
     steps:
