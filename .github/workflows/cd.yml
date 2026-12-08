@@ -30,4 +30,4 @@ jobs:
           ssh-keyscan -H prod >> ~/.ssh/known_hosts
 
       - name: Say hello
-        run: ssh debian@prod 'echo "hello from $(hostname)"'
+        run: ssh deploy@prod 'sudo /usr/local/sbin/koffito-deploy'
