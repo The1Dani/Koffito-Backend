@@ -78,9 +78,11 @@ process: run one uvicorn worker per container and scale by replicas, or plug a s
 ## Background jobs
 
 `jobs/` runs with `ServiceAuth()` (no user). They run in this order:
-- `matchmaking.py` (v1) chunks an open event's `joined` participants, in join order, into
-  groups of `target_group_size`, creates the groups and marks participants and event
-  `matched`.
+- `matchmaking.py` splits an open event's `joined` participants into groups of
+  `target_group_size` (sizes follow join order). Each group starts from whoever waited longest
+  and is filled with the people most like it: a shared language first, then the cosine
+  similarity of their survey embeddings, which pgvector computes for every pair of waiting
+  people. `apply_event_matches()` writes the whole plan in one transaction.
 - `venues.py` (v1) gives a venue-less group the largest active café that seats it.
 - `reminders.py` emails participants whose event starts within 24 h / 3 h (`EmailNotifier`;
   only confirmed addresses, respecting the reminders setting). It stamps `reminded_*_at`
@@ -89,6 +91,13 @@ process: run one uvicorn worker per container and scale by replicas, or plug a s
 
 `runner.py` runs them every `JOBS_INTERVAL_SECONDS`. `python -m koffito.jobs <name|all> [--loop]`
 is the one-shot or cron entry point, and `compose.yaml` runs it as the `jobs` service.
+
+### Survey embeddings
+
+Computed in Postgres, not in Python: a trigger on `surveys` sets `embedding` (and
+`embedding_version`) whenever `survey_data` is written, from the configuration tables
+`embedding_blocks` / `embedding_features`. Changing those tables re-encodes every survey in the
+same transaction. Details and how to tune it: [database.md](database.md#survey-embeddings).
 
 ## Adding a resource
 
