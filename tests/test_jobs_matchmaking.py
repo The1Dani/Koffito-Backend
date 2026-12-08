@@ -46,12 +46,27 @@ def test_plan_groups_puts_people_who_share_a_language_together():
     assert ids(plan_groups(ps, 2)) == [["p0", "p3"], ["p1", "p2"]]
 
 
-def test_plan_groups_breaks_language_ties_by_survey_overlap():
+def test_plan_groups_breaks_language_ties_by_survey_similarity():
     ps = people(4)
     for p in ps:
         p["languages"] = ["ro"]
-    ps[0]["survey"] = {"interests": ["books", "jazz"]}
-    ps[1]["survey"] = {"interests": ["football"]}
-    ps[2]["survey"] = {"interests": ["jazz"]}
-    ps[3]["survey"] = {"interests": ["football"]}
-    assert ids(plan_groups(ps, 2)) == [["p0", "p2"], ["p1", "p3"]]
+    similarity = {
+        frozenset(("p0", "p2")): 0.9,
+        frozenset(("p0", "p1")): 0.1,
+        frozenset(("p0", "p3")): 0.2,
+        frozenset(("p1", "p3")): 0.8,
+    }
+    assert ids(plan_groups(ps, 2, similarity)) == [["p0", "p2"], ["p1", "p3"]]
+
+
+def test_plan_groups_language_outweighs_survey_similarity():
+    ps = people(4)
+    for p, langs in zip(ps, (["ro"], ["en"], ["en"], ["ro"]), strict=True):
+        p["languages"] = langs
+    # p0 and p1 have identical surveys but no common language.
+    similarity = {frozenset(("p0", "p1")): 1.0, frozenset(("p0", "p3")): 0.0}
+    assert ids(plan_groups(ps, 2, similarity)) == [["p0", "p3"], ["p1", "p2"]]
+
+
+def test_plan_groups_without_similarity_keeps_join_order():
+    assert ids(plan_groups(people(4), 2, {})) == [["p0", "p1"], ["p2", "p3"]]

@@ -24,7 +24,7 @@ A `profiles` row (and `user_settings`) is created in the same statement as the `
 | `profiles` | one per auth user (`id` = `auth.users.id`, created by trigger) | `display_name`, `avatar_emoji`, `avatar_url`, `gender`, `date_of_birth` (18+), `occupation`, `favorite_coffee`, `onboarded_at`, `is_admin` (read-only through the API) |
 | `user_settings` | per user (created by trigger) | `notifications_enabled`, `reminders_enabled` |
 | `profile_languages` | languages per user | `language` ∈ `ro, ru, en`, unique per user |
-| `surveys` | one per user | `survey_data` jsonb `{question: [answers]}`, `embedding vector(64)`, `embedding_version`, `completed_at` |
+| `surveys` | one per user | `survey_data` jsonb `{question: [answers]}`, `embedding vector(64)` (set by trigger from the answers, see [Survey embeddings](#survey-embeddings); null when no answer is recognised), `embedding_version` (fingerprint of the embedding configuration), `completed_at` |
 | `venues` | cafés | `name`, `address`, `description`, `photo_url`, `website`, `phone`, `maps_url`, `google_place_id`, `latitude`, `longitude`, `rating` 0–5, `popular_times` int[7], `capacity`, `is_active` |
 | `events` | a coffee talk | `title`, `event_at`, `capacity` (default 40), `target_group_size` 2–8, `reveal_at` ≤ `event_at` (default `event_at − 24h`), `default_venue_id`, `status`, `created_by` |
 | `groups` | a matched group | `event_id`, `venue_id` (inherited from the event on insert), `reserved_by`, `reservation_status`, `reservation_notes`, `avg_distance` |
@@ -94,6 +94,65 @@ Helpers used by policies: `is_group_member`, `group_revealed`, `shares_revealed_
 
 `rate_event` upserts the caller's rating only if they attended; `admin_list_events` returns
 rows only for admins (it is the one place `events.default_venue_id` is read for blind events).
+
+## Survey embeddings
+
+`surveys.embedding` (`vector(64)`) is what matchmaking compares: the cosine similarity of two
+people's embeddings, computed by pgvector (`jobs/matchmaking.py`). Everything about it lives in
+the database (migration `008_embedding_config.sql`):
+
+| Object | Role |
+| --- | --- |
+| `embedding_blocks (name, weight, combine)` | groups of dimensions scaled together; `combine` ∈ `max`, `sum` |
+| `embedding_features (question, option, block, dim, value)` | answering `option` to `question` puts `value` on dimension `dim` (0–63) of `block`; one answer may have several rows |
+| `embed_survey(jsonb) → vector(64)` | the encoder (`language sql stable`) |
+| `embedding_config_version() → int` | fingerprint of both tables; stored in `surveys.embedding_version` |
+| `trg_surveys_embedding` | before insert / update of `survey_data`: sets `embedding`, `embedding_version` |
+| `trg_embedding_blocks_changed`, `trg_embedding_features_changed` | after any statement on the config tables: checks it, re-encodes every survey |
+
+**Encoding.** The answers are the distinct `(question, option)` pairs whose option is a string;
+unknown ones are ignored. Per `(block, dim)` the matching feature values are combined (`max`:
+the strongest; `sum`: they add up). Each block is scaled to length 1 and multiplied by its
+weight, so ticking five hobbies doesn't outweigh one personality answer; unused dims are 0; the
+whole vector is scaled to length 1. No recognised answer → `null` (matchmaking then uses
+language and join order only for that person).
+
+**Seeded configuration** (reproduces the original Python encoder exactly; option keys mirror
+koffito-web `src/data/survey.ts`):
+
+| Block | Weight | Combine | Dims |
+| --- | --- | --- | --- |
+| `motivation` | 0.7 | max | 0–4, one per option |
+| `hobbies` | 1.0 | max | 5–12 |
+| `topics` | 1.0 | max | 13–18 |
+| `meetup` | 0.8 | max | 19–21 |
+| `personality` | 0.8 | max | 22 introvert, 23 extrovert, 24 in-between; ambivert = 0.5 / 0.5 / 0.7 |
+| `concepts` | 0.6 | sum | 25 travel, 26 active, 27 culture, 28 new people, 29 cafés — related answers to different questions |
+
+Dims 30–63 are free.
+
+**Changing it.** Edit the tables with plain SQL, in a new migration so every environment gets
+it. For example, to make hobbies count more and add a survey option:
+
+```sql
+update embedding_blocks set weight = 1.5 where name = 'hobbies';
+-- a new option takes a free dim (30–63); a block's dims don't have to be next to each other
+insert into embedding_features values ('hobbies', 'gaming', 'hobbies', 30, 1);
+```
+
+Each statement re-encodes every stored survey in the same transaction (a no-op change re-encodes
+nothing). Rules:
+
+- A dimension belongs to exactly one block; a statement that breaks this fails with
+  `embedding_dim_conflict`.
+- The re-encode takes `SHARE ROW EXCLUSIVE` on `surveys`: survey saves (not reads) wait until
+  the config transaction commits, so none is left encoded with the old configuration.
+- `select count(*) from surveys where embedding_version <> embedding_config_version()` must be 0.
+- Why re-encode at once instead of bumping a version and re-encoding from a job: matchmaking
+  compares vectors with each other, and vectors from two configurations can't be compared, so
+  there must never be a mix. It costs a full `surveys` rewrite per config statement — fine at
+  Koffito's size; at hundreds of thousands of surveys, move the re-encode to batches in a job
+  (the version check above finds the stale rows).
 
 ## Migrations
 

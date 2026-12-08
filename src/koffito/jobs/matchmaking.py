@@ -6,20 +6,22 @@ group with stays `joined` (the event stays `open`) until someone else joins.
 
 Who goes into which group is refined by affinity: each group starts from the person who has
 waited longest and is filled with the waiting people most like the group so far — sharing a
-language matters most, then overlapping survey answers. With no languages or answers it falls
-back to plain join order.
+language matters most, then how similar their surveys are: the cosine similarity of their
+survey embeddings (`surveys.embedding`, kept current by the database: migration 008), computed
+by pgvector. People without an embedding (no recognised answers) add nothing; with no languages
+or embeddings it falls back to plain join order.
 
 Per open event starting within MATCH_LEAD:
-  1. load the waiting (`joined`, ungrouped) participants with languages and survey answers
+  1. load the waiting (`joined`, ungrouped) participants with their languages, and the
+     similarity of every pair of them (one pgvector query)
   2. plan_groups()
   3. apply_event_matches(): one transaction that locks the event and participants, checks the
      plan still matches who is waiting, then writes groups, members and the event status — or
      nothing, and the next tick plans again.
-
-v2 (not here yet): survey embeddings (pgvector) once something writes `surveys.embedding`.
 """
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -31,7 +33,9 @@ from ..db import Database, DatabaseError, ServiceAuth
 logger = logging.getLogger(__name__)
 
 MATCH_LEAD = timedelta(hours=26)  # a little before the default reveal_at (event_at - 24h)
-LANGUAGE_WEIGHT = 1000  # one shared language outweighs any amount of survey overlap
+LANGUAGE_WEIGHT = 1000  # one shared language outweighs any survey similarity (at most 1 per pair)
+
+Similarity = Mapping[frozenset[str], float]  # {frozenset({participant id, participant id}): cosine}
 
 
 @dataclass
@@ -55,29 +59,26 @@ def group_sizes(count: int, target_size: int) -> list[int]:
     return sizes
 
 
-def affinity(a: dict[str, Any], b: dict[str, Any]) -> int:
+def affinity(a: dict[str, Any], b: dict[str, Any], similarity: Similarity) -> float:
     shared_language = bool(set(a.get("languages") or ()) & set(b.get("languages") or ()))
-    survey_a, survey_b = a.get("survey") or {}, b.get("survey") or {}
-    overlap = sum(
-        len(set(survey_a[key]) & set(survey_b[key]))
-        for key in survey_a.keys() & survey_b.keys()
-        if isinstance(survey_a[key], list) and isinstance(survey_b[key], list)
-    )
-    return LANGUAGE_WEIGHT * shared_language + overlap
+    return LANGUAGE_WEIGHT * shared_language + similarity.get(frozenset((a["id"], b["id"])), 0.0)
 
 
-def plan_groups(participants: list[dict[str, Any]], target_size: int) -> list[list[dict[str, Any]]]:
+def plan_groups(
+    participants: list[dict[str, Any]], target_size: int, similarity: Similarity | None = None
+) -> list[list[dict[str, Any]]]:
     """Groups of the join-order sizes, filled by affinity (ties keep join order).
 
-    `participants` must already be in join order.
+    `participants` must already be in join order; `similarity` holds the pairs that have one.
     """
+    similarity = similarity or {}
     remaining = list(participants)
     groups = []
     for size in group_sizes(len(participants), target_size):
         group = [remaining.pop(0)]  # whoever has waited longest anchors the group
         while len(group) < size:
             # max() keeps the first of equal scores, i.e. the earliest joiner.
-            best = max(remaining, key=lambda p: sum(affinity(p, m) for m in group))
+            best = max(remaining, key=lambda p: sum(affinity(p, m, similarity) for m in group))
             remaining.remove(best)
             group.append(best)
         groups.append(group)
@@ -87,13 +88,31 @@ def plan_groups(participants: list[dict[str, Any]], target_size: int) -> list[li
 WAITING = """
 select ep.id, ep.user_id, ep.joined_at,
        coalesce((select array_agg(l.language order by l.language)
-                 from public.profile_languages l where l.user_id = ep.user_id), '{}') as languages,
-       coalesce(s.survey_data, '{}'::jsonb) as survey
+                 from public.profile_languages l where l.user_id = ep.user_id), '{}') as languages
 from public.event_participants ep
-left join public.surveys s on s.user_id = ep.user_id
 where ep.event_id = %s and ep.status = 'joined' and ep.group_id is null
 order by ep.joined_at asc, ep.id asc
 """
+
+# Cosine similarity (1 - pgvector's cosine distance `<=>`) of every pair of waiting people who
+# both have an embedding. Exact, over this event's waiting list only — a few dozen rows, where
+# an approximate index scan (idx_surveys_embedding) would add nothing and could miss pairs.
+SIMILARITY = """
+with waiting as (
+  select ep.id, s.embedding
+  from public.event_participants ep
+  join public.surveys s on s.user_id = ep.user_id
+  where ep.event_id = %s and ep.status = 'joined' and ep.group_id is null
+    and s.embedding is not null
+)
+select a.id as a, b.id as b, 1 - (a.embedding <=> b.embedding) as similarity
+from waiting a join waiting b on a.id < b.id
+"""
+
+
+async def load_similarity(sb: Database, event_id: str) -> dict[frozenset[str], float]:
+    rows = await sb.fetch(SIMILARITY, [event_id], auth=ServiceAuth())
+    return {frozenset((r["a"], r["b"])): float(r["similarity"]) for r in rows}
 
 
 async def run_matchmaking(sb: Database, *, now: datetime | None = None) -> MatchmakingStats:
@@ -112,7 +131,8 @@ async def run_matchmaking(sb: Database, *, now: datetime | None = None) -> Match
     for event in events:
         stats.events_considered += 1
         participants = await sb.fetch(WAITING, [event["id"]], auth=ServiceAuth())
-        groups = plan_groups(participants, event["target_group_size"])
+        similarity = await load_similarity(sb, event["id"])
+        groups = plan_groups(participants, event["target_group_size"], similarity)
         if not groups:
             continue
         try:
