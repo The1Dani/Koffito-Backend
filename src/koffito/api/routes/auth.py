@@ -120,6 +120,11 @@ def _limit_email(request: Request, email: str) -> None:
 
 
 def _require_csrf_header(request: Request) -> None:
+    """A custom header a cross-site form or image cannot send. The web app sends
+    `X-Requested-With: koffito`; the mobile app's `X-Koffito-Client: native` is just as
+    un-forgeable cross-site, so it counts too (the docs tell the app to send only that one)."""
+    if is_native(request):
+        return
     if request.headers.get(CSRF_HEADER, "").lower() != "koffito":
         raise ForbiddenError("Missing request header", code="csrf_header_missing")
 
