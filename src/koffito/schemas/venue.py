@@ -1,23 +1,30 @@
-import uuid
+"""Café dashboard. Guests carry only email + accept time, by design (see 005_venue_dashboard)."""
+
 from datetime import datetime
+from typing import Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
-
-class VenueCreate(BaseModel):
-    name: str
-    address: str
-    maps_url: str | None = None
-    capacity: int = Field(gt=0)
+from .common import StrictModel
 
 
-class VenueOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+class ReservationGuest(BaseModel):
+    email: str
+    acceptedAt: datetime | None
 
-    id: uuid.UUID
-    name: str
-    address: str
-    maps_url: str | None
-    capacity: int
-    is_active: bool
-    created_at: datetime
+
+class ReservationOut(BaseModel):
+    id: UUID
+    venueId: UUID
+    venueName: str
+    eventAt: datetime
+    status: Literal["pending", "confirmed", "cancelled"]
+    notes: str | None
+    people: int
+    guests: list[ReservationGuest]
+
+
+class ReservationResponseIn(StrictModel):
+    accept: bool
+    notes: str | None = Field(default=None, max_length=500)

@@ -1,34 +1,45 @@
 # Koffito — Documentation
 
-Koffito is a FastAPI + SQLAlchemy backend for organising social meetup events: admins
-create events at venues, users register, participants get split into groups, and each
-group is seated at a venue. Group assignments are hidden until the event's `reveal_at`
-moment, which is where the `revealed` event status comes from.
+Koffito is a coffee-meetup app: people sign up, answer a short survey, join an event, get
+matched into a small group, confirm 24 h and 3 h before, and meet at a café that is revealed
+shortly before the event. This repository is the **backend API** the app talks to.
 
 ## Contents
 
 | Document | What it covers |
 | --- | --- |
-| [architecture.md](architecture.md) | Layering (routes → services → repositories → models), package layout |
-| [database.md](database.md) | Every table, column, enum, constraint and index; migrations and RLS |
-| [api.md](api.md) | HTTP endpoints, request/response schemas, status codes |
-| [development.md](development.md) | Commands to get running locally, with Docker, and to write migrations |
+| [security.md](security.md) | Our own authentication and authorization: passwords, tokens, sessions, email links, rate limits, access rules |
+| [frontend-integration.md](frontend-integration.md) | The contract for the app: auth routes, API client, every endpoint, error codes |
+| [architecture.md](architecture.md) | Request flow, layering, background jobs |
+| [api.md](api.md) | Routers, error envelope, rate limits, OpenAPI |
+| [database.md](database.md) | Tables, enums, SQL functions, access rules, migrations |
+| [development.md](development.md) | Local setup, tests, lint, jobs, Docker, CI |
+
+## How the pieces fit
+
+- **This API owns accounts and sessions.** Sign-up with email confirmation, sign-in,
+  rotating refresh tokens in an httpOnly cookie, short-lived access tokens, password
+  reset/change — all implemented here (`src/koffito/auth`).
+- **Every data request** carries `Authorization: Bearer <access token>`. The API verifies it,
+  then works in **our own Postgres** inside a transaction that knows the user
+  (`app.user_id`); the SQL functions decide what each user may see or change. Admin routes
+  additionally check `profiles.is_admin`.
+- **Background jobs** (matchmaking, venue assignment, 24 h / 3 h reminders, event completion)
+  run in the backend without a user.
+- **Email** goes out over SMTP; locally Mailpit catches it (http://localhost:8025).
 
 ## Stack
 
-- **Python 3.14.7** (pinned exactly in `pyproject.toml`; `.python-version` says `3.14`)
-- **FastAPI 0.141.1** with the `standard` extras (includes `uvicorn`)
-- **SQLAlchemy 2.0.52** — declarative ORM with `Mapped[...]` / `mapped_column`
-- **Alembic 1.19.2** — schema migrations
-- **psycopg 3.3.5** (binary) — PostgreSQL driver
-- **uv** — dependency resolution, lockfile (`uv.lock`) and the Docker build
-
-The database is Postgres hosted on Supabase (RLS is enabled per table and
-`profiles.id` / `admins.id` mirror `auth.users.id`). `DATABASE_URL` is required — there
-is no fallback database.
+- **Python 3.14.7** (pinned exactly), **uv** for dependencies, lockfile and the Docker build
+- **FastAPI 0.141** (async), **pydantic-settings**
+- **Postgres 17 + pgvector** via **psycopg 3** (async pool)
+- **argon2-cffi** (passwords), **PyJWT** (access tokens), **aiosmtplib** (email)
+- **pytest / pytest-asyncio / ruff** (dev group); tests run against a real Postgres
 
 ## Current state
 
-The schema is complete for all nine tables, but only **venues** has an API surface
-(routes, schemas, service, repository). Profiles, events, groups, participants, surveys,
-reports and admins exist as models and migrations only.
+Complete API surface for the app (`/auth`, `/me`, `/events`, `/users`, `/reports`) and for
+admins (`/admin/events`, `/admin/venues`, `/admin/reports`). All four jobs run: reminders, a v1
+matchmaking (groups in join order), a v1 venue assignment (largest active café that seats the
+group) and event completion (2 h after the start). Reminders go out by email
+(`EmailNotifier`, times in `APP_TIMEZONE`); similarity-based matching is the intended v2.

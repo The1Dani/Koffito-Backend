@@ -1,30 +1,21 @@
-import uuid
+from typing import Any
+from uuid import UUID
 
-from sqlalchemy.orm import Session
-
-from ..models import Venue
-from ..repositories import VenueRepository
-
-
-class VenueNotFound(Exception):
-    def __init__(self, venue_id: uuid.UUID):
-        self.venue_id = venue_id
+from ..core.auth import AuthenticatedUser
+from ..db import Database, UserAuth
+from ..repositories import RpcRepository
+from ..schemas import ReservationResponseIn
 
 
 class VenueService:
-    """Business rules for venues. Routers call this, never the repository directly."""
+    """Café staff. Who may see/answer which reservation is decided in SQL (venue_staff)."""
 
-    def __init__(self, db: Session):
-        self.repo = VenueRepository(db)
+    def __init__(self, sb: Database, user: AuthenticatedUser) -> None:
+        self.user = user
+        self._rpc = RpcRepository(sb, UserAuth(user.id))
 
-    def create_venue(self, name: str, address: str, maps_url: str | None, capacity: int) -> Venue:
-        return self.repo.create(name, address, maps_url, capacity)
+    async def reservations(self) -> list[dict[str, Any]]:
+        return await self._rpc.venue_reservations()
 
-    def get_venue(self, venue_id: uuid.UUID) -> Venue:
-        venue = self.repo.get(venue_id)
-        if venue is None:
-            raise VenueNotFound(venue_id)
-        return venue
-
-    def list_venues(self) -> list[Venue]:
-        return self.repo.list_active()
+    async def respond(self, group_id: UUID, body: ReservationResponseIn) -> None:
+        await self._rpc.venue_respond(group_id, body.accept, body.notes)
