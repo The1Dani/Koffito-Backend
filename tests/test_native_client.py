@@ -50,6 +50,32 @@ def test_native_refresh_rotates_and_logout_revokes(client, outbox):
     )
 
 
+def test_native_refresh_and_logout_need_only_the_native_header(client, outbox):
+    """The app sends `X-Koffito-Client: native`, not the web's CSRF header (the shared test
+    client adds that one by default, which hid this)."""
+    signup(client, outbox, "ana@example.com")
+    token = native_login(client)["refresh_token"]
+    del client.headers["X-Requested-With"]
+    r = client.post("/auth/refresh", headers=NATIVE, json={"refresh_token": token})
+    assert r.status_code == 200, r.text
+    fresh = r.json()["refresh_token"]
+    r = client.post("/auth/logout", headers=NATIVE, json={"refresh_token": fresh})
+    assert r.status_code == 204, r.text
+    assert (
+        client.post("/auth/refresh", headers=NATIVE, json={"refresh_token": fresh}).status_code
+        == 401
+    )
+
+
+def test_cookie_refresh_without_any_client_header_is_refused(client, outbox):
+    signup(client, outbox, "ana@example.com")
+    client.post("/auth/login", json={"email": "ana@example.com", "password": PASSWORD})
+    del client.headers["X-Requested-With"]
+    r = client.post("/auth/refresh")
+    assert r.status_code == 403
+    assert r.json()["error"]["code"] == "csrf_header_missing"
+
+
 def test_body_token_is_ignored_without_the_native_header(client, outbox):
     signup(client, outbox, "ana@example.com")
     token = native_login(client)["refresh_token"]
