@@ -1,38 +1,60 @@
-volumes:
-  pg_data_koffito:
+# Local stack: our own Postgres, a fake SMTP inbox, and (optionally) the API + jobs in Docker.
+#   docker compose up -d db mail          # what you need for `uv run koffito` on the host
+#   docker compose up -d                  # everything, API on http://localhost:8000
+# Mailpit shows every email the backend sends at http://localhost:8025.
 services:
   db:
+    # pgvector: surveys keep their matchmaking embedding as a `vector(64)`.
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: koffito
+      POSTGRES_PASSWORD: koffito
+      POSTGRES_DB: koffito
     ports:
       - "5432:5432"
-    image: postgres:17.6-trixie
-    env_file:
-      - .env
     volumes:
       - pg_data_koffito:/var/lib/postgresql/data
     healthcheck:
-          test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
-          interval: 10s
-          timeout: 5s
-          retries: 5
-          start_period: 10s
-  db-migrate:
-    build: .
-    environment:
-      - DATABASE_URL=postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
-    command: ["alembic", "upgrade", "head"]
-    depends_on:
-      db:
-        condition: service_healthy
-    restart: "no"
+      test: ["CMD-SHELL", "pg_isready -U koffito -d koffito"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mail:
+    image: axllent/mailpit:v1.27
+    ports:
+      - "1025:1025" # SMTP
+      - "8025:8025" # web inbox
+
   app:
     build: .
+    profiles: ["full"]
     ports:
       - "8000:8000"
+    env_file:
+      - .env
     environment:
-      - DATABASE_URL=postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      DATABASE_URL: postgresql://koffito:koffito@db:5432/koffito
+      SMTP_HOST: mail
     depends_on:
       db:
         condition: service_healthy
-        restart: true
-      db-migrate:
-        condition: service_completed_successfully
+    command: ["sh", "-c", "python -m koffito.migrate && uvicorn koffito.asgi:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips '*'"]
+
+  # Background jobs (matchmaking, venue assignment, reminders, event completion) as their own
+  # service so `app` replicas never double up; or set JOBS_ENABLED=true on exactly one `app`.
+  jobs:
+    build: .
+    profiles: ["full"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://koffito:koffito@db:5432/koffito
+      SMTP_HOST: mail
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["python", "-m", "koffito.jobs", "all", "--loop"]
+
+volumes:
+  pg_data_koffito:

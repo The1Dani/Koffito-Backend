@@ -7,3 +7,8 @@ dist
 .env*
 *.db
 .pytest_cache
+.superpowers/
+!.env.example
+
+# local test accounts
+db/seed/dev-accounts.txt

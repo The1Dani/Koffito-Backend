@@ -1,0 +1,7 @@
+nav:
+  - Home: README.md
+  - frontend-integration.md
+  - architecture.md
+  - api.md
+  - database.md
+  - development.md
